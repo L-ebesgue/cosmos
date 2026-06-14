@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cosmos3-Nano Fine-Tuning Feasibility Report</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --panel2:#1c2230; --ink:#e6edf3; --muted:#9aa7b4;
+    --line:#2a3038; --accent:#76b900; --accent2:#58a6ff; --warn:#e3b341; --bad:#f85149; --good:#3fb950;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+  .wrap{max-width:960px;margin:0 auto;padding:40px 24px 80px}
+  header{border-bottom:2px solid var(--accent);padding-bottom:20px;margin-bottom:8px}
+  h1{font-size:30px;margin:0 0 6px}
+  h2{font-size:22px;margin:42px 0 14px;border-left:4px solid var(--accent);padding-left:12px}
+  h3{font-size:17px;margin:26px 0 10px;color:var(--accent2)}
+  .sub{color:var(--muted);font-size:14px}
+  p{margin:12px 0}
+  a{color:var(--accent2);text-decoration:none}
+  a:hover{text-decoration:underline}
+  code{background:#0b0f14;border:1px solid var(--line);border-radius:5px;padding:1px 6px;
+    font:13px/1.5 "SF Mono",Menlo,Consolas,monospace;color:#cdd9e5}
+  pre{background:#0b0f14;border:1px solid var(--line);border-radius:8px;padding:14px 16px;overflow:auto}
+  pre code{border:0;padding:0;background:none}
+  table{width:100%;border-collapse:collapse;margin:14px 0;font-size:14.5px}
+  th,td{border:1px solid var(--line);padding:9px 12px;text-align:left;vertical-align:top}
+  th{background:var(--panel2);color:var(--ink);font-weight:600}
+  tr:nth-child(even) td{background:#12161d}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px 22px;margin:18px 0}
+  .verdict{border-left:5px solid var(--accent)}
+  .callout{border-radius:10px;padding:14px 18px;margin:16px 0;border:1px solid}
+  .callout.warn{background:rgba(227,179,65,.08);border-color:var(--warn)}
+  .callout.bad{background:rgba(248,81,73,.08);border-color:var(--bad)}
+  .callout.good{background:rgba(63,185,80,.08);border-color:var(--good)}
+  .callout b{color:var(--ink)}
+  .tag{display:inline-block;font-size:12px;font-weight:600;padding:2px 9px;border-radius:999px;margin-right:6px}
+  .t-yes{background:rgba(63,185,80,.15);color:var(--good);border:1px solid var(--good)}
+  .t-cond{background:rgba(227,179,65,.15);color:var(--warn);border:1px solid var(--warn)}
+  .t-no{background:rgba(248,81,73,.15);color:var(--bad);border:1px solid var(--bad)}
+  ul{margin:10px 0;padding-left:22px}
+  li{margin:6px 0}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media(max-width:680px){.grid{grid-template-columns:1fr}}
+  footer{margin-top:50px;border-top:1px solid var(--line);padding-top:18px;color:var(--muted);font-size:13px}
+  .kv{color:var(--muted)}
+  .big{font-size:19px;font-weight:600}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>Cosmos3-Nano — Fine-Tuning Feasibility Report</h1>
+  <div class="sub">Target: action / policy (DROID) post-training &nbsp;•&nbsp; Hardware in question: 16&times; A100 (shared, not guaranteed) &nbsp;•&nbsp; Prepared 2026-06-14</div>
+</header>
+
+<div class="card verdict">
+  <div class="big">Bottom line &nbsp;<span class="tag t-cond">FEASIBLE — CONDITIONALLY</span></div>
+  <p style="margin-bottom:6px">If your A100s are the <b>80&nbsp;GB</b> variant, you can run NVIDIA's validated DROID action-policy
+  recipe by lowering the per-rank batch (32&nbsp;&rarr;&nbsp;~8&ndash;16) and recovering effective batch with gradient
+  accumulation / HSDP. Your 16-GPU count even <b>matches the validated 2-node / 16-rank topology</b>.</p>
+  <p style="margin:6px 0 0">The binding constraints are <b>not raw compute</b>. They are (1) per-GPU memory versus the
+  141&nbsp;GB H200 the recipe was tuned on, and (2) holding a <b>stable, simultaneous</b> allocation on a shared cluster.
+  On <b>40&nbsp;GB</b> A100s this recipe is marginal-to-impractical.</p>
+</div>
+
+<h2>1. The honest take on GPU requirements</h2>
+
+<div class="callout bad">
+  <b>This repository gives you no fine-tuning hardware numbers.</b> The entire &ldquo;Finetune&rdquo; section of the
+  <code>cosmos</code> README is two sentences that link out to the external
+  <a href="https://github.com/NVIDIA/cosmos-framework/blob/main/docs/training.md">Cosmos Framework training guide</a>.
+  There is <b>no VRAM figure, no GPU count, and no LoRA-vs-full-FT guidance anywhere in this codebase.</b>
+  Every number below was pulled from the external framework docs/configs, not from this repo.
+</div>
+
+<div class="callout warn">
+  <b>The recommended tier is 80&nbsp;GB-class datacenter GPUs.</b> The general training guide was
+  &ldquo;tested on 8&times; H100 (80&nbsp;GB)&rdquo;; the action-policy recipe was validated on <b>H200 (141&nbsp;GB)</b>.
+  Crucially, that recipe was <b>already memory-bound on a 141&nbsp;GB card</b> &mdash; batch 64/128 OOM'd, so they
+  capped per-rank batch at 32. An A100-80GB has only <b>~57%</b> of that memory, and activation checkpointing is
+  already set to <code>"full"</code> (nothing more to reclaim there). Expect to trade batch size down and lean on
+  gradient accumulation.
+</div>
+
+<div class="callout warn">
+  <b>&ldquo;Shared, not guaranteed&rdquo; is the real blocker &mdash; bigger than VRAM.</b> FSDP/HSDP is
+  <i>synchronous</i> distributed training: every rank must stay alive for the whole run. On a preemptible cluster a
+  16-GPU, 2-node job is fragile &mdash; lose one rank and the run dies. The mitigation is the single-node 8-GPU config
+  plus checkpoint-resume (below), not more hardware.
+</div>
+
+<h2>2. Cosmos3-Nano — model spec</h2>
+<p class="sub">Source: this repo's <code>README.md</code> (model-family, generation-settings, and benchmark tables).</p>
+<table>
+  <tr><th>Property</th><th>Value</th></tr>
+  <tr><td>Parameters</td><td><b>16B</b> (model-family table)<sup>&dagger;</sup></td></tr>
+  <tr><td>Architecture</td><td>Unified Mixture-of-Transformers (MoT): autoregressive transformer for reasoning + diffusion transformer for generation; shared layers + 3D mRoPE</td></tr>
+  <tr><td>Runtime surfaces</td><td>Reasoner (text+vision&rarr;text) &nbsp;•&nbsp; Generator (text/vision/sound/action&rarr;vision/sound/action)</td></tr>
+  <tr><td>Precision</td><td>BF16 tested</td></tr>
+  <tr><td>GPU architectures</td><td>NVIDIA Ampere, Hopper, Blackwell</td></tr>
+  <tr><td>OS</td><td>Linux only</td></tr>
+  <tr><td>Generation range</td><td>256p&ndash;720p, 5&ndash;300 frames, 10&ndash;30 FPS</td></tr>
+  <tr><td>Validated <i>inference</i> hardware</td><td>H100 NVL, H100 80GB SXM, H200 141GB (all &ge;80&nbsp;GB)</td></tr>
+</table>
+<p class="sub"><sup>&dagger;</sup> This repo lists Nano as 16B. The framework docs describe it as a sparse MoT, so
+<i>active</i> parameters are lower than the 16B total &mdash; but the H200 OOM behavior of the actual recipe is the number
+that governs feasibility, not the parameter count.</p>
+
+<h2>3. What NVIDIA validated for your exact target (DROID action / policy)</h2>
+<p class="sub">Sources: <code>docs/action_policy_droid_posttrain.md</code>,
+<code>examples/toml/sft_config/action_policy_droid_repro.toml</code>,
+<code>examples/launch_sft_action_policy_droid.sh</code> (cosmos-framework, <code>main</code>).</p>
+<table>
+  <tr><th>Item</th><th>Validated value</th></tr>
+  <tr><td>Hardware</td><td><b>H200 (141&nbsp;GB)</b> — &ldquo;1 node / 8 GPU&rdquo; and &ldquo;2 nodes / 16 ranks (HSDP)&rdquo;</td></tr>
+  <tr><td>Method</td><td><b>Full fine-tune</b> — trains generation + action heads; action heads fresh-initialized (not loaded from base)</td></tr>
+  <tr><td>Precision</td><td><code>precision = "bfloat16"</code> (master params float32)</td></tr>
+  <tr><td>Parallelism</td><td>FSDP: <code>data_parallel_shard_degree = 8</code>, <code>data_parallel_replicate_degree = 1</code> (set = #nodes for HSDP)</td></tr>
+  <tr><td>Activation checkpointing</td><td><code>mode = "full"</code> (already maximal)</td></tr>
+  <tr><td>Per-rank batch</td><td><b>32</b> — comment notes <b>64/128 OOM on a ~139&ndash;141&nbsp;GiB H200</b>; global batch = 32 &times; world_size</td></tr>
+  <tr><td>Iterations</td><td><code>max_iter = 10000</code>, <code>save_iter = 1000</code> (resumable on re-launch)</td></tr>
+  <tr><td>Task config</td><td>480p, action space <code>joint_pos</code> (8D incl. gripper), <code>use_state = true</code>, LR <code>2e-4</code></td></tr>
+  <tr><td>Launcher</td><td><code>NPROC_PER_NODE=8</code> default; first run <code>convert_model_to_dcp</code> to produce the base checkpoint</td></tr>
+</table>
+
+<h2>4. Evaluation against 16&times; A100 (shared)</h2>
+
+<div class="grid">
+  <div class="card">
+    <h3 style="margin-top:0">What works in your favor</h3>
+    <ul>
+      <li><span class="tag t-yes">MATCH</span> 16 GPUs = the validated <b>2-node / 16-rank HSDP</b> layout (<code>shard_degree=8</code>, <code>replicate_degree=2</code>).</li>
+      <li>You can also run the simpler validated <b>1-node / 8-GPU</b> config.</li>
+      <li>Recipe is <b>resumable</b> every 1000 iters — survives preemption with bounded loss.</li>
+      <li>Compute throughput on 16 A100s is ample; this is not a FLOPs problem.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0">What works against you</h3>
+    <ul>
+      <li><span class="tag t-cond">MEMORY</span> Tuned on 141&nbsp;GB H200 and <b>already batch-capped</b>; A100-80GB ≈ 57% of that VRAM.</li>
+      <li>Activation checkpointing already <code>"full"</code> — no further headroom from that knob.</li>
+      <li><span class="tag t-no">SCHEDULING</span> Synchronous FSDP needs <b>all ranks at once</b>; shared/preemptible alloc can kill multi-node runs.</li>
+      <li>A100-<b>40GB</b>: this recipe is marginal-to-impractical.</li>
+    </ul>
+  </div>
+</div>
+
+<h3>How to make it fit an A100-80GB</h3>
+<ul>
+  <li>Lower per-rank batch: override <code>dataloader_train.max_samples_per_batch</code> from <b>32</b> to roughly <b>8&ndash;16</b>.</li>
+  <li>Recover effective batch with <b>gradient accumulation</b> (<code>grad_accum_iter</code>) and/or the 16-rank HSDP topology.</li>
+  <li>Keep <code>precision = "bfloat16"</code> and activation checkpointing <code>mode = "full"</code>.</li>
+  <li>Optional: avoid <code>torch.compile</code> (the guide notes it &ldquo;improves speed at the cost of memory&rdquo;).</li>
+</ul>
+
+<h3>How to survive a shared cluster</h3>
+<ul>
+  <li><b>Prefer the single-node 8-GPU config.</b> Getting 8 co-located GPUs is far easier than holding 16 across 2 nodes; it is also the simpler validated setup.</li>
+  <li>Rely on <b>checkpoint-resume</b> (<code>save_iter = 1000</code>): worst-case loss is &lt;1000 of 10000 iters per preemption.</li>
+  <li>Only scale to 16-rank HSDP with a <b>guaranteed simultaneous</b> reservation.</li>
+</ul>
+
+<h2>5. Decision matrix</h2>
+<table>
+  <tr><th>Your A100</th><th>Single-node 8-GPU</th><th>2-node 16-rank HSDP</th><th>Notes</th></tr>
+  <tr>
+    <td><b>80 GB</b></td>
+    <td><span class="tag t-cond">OK w/ tuning</span></td>
+    <td><span class="tag t-yes">Best fit</span></td>
+    <td>Drop batch to 8&ndash;16 + grad-accum; topology matches validated HSDP run.</td>
+  </tr>
+  <tr>
+    <td><b>40 GB</b></td>
+    <td><span class="tag t-no">Marginal</span></td>
+    <td><span class="tag t-cond">Maybe, heavy compromise</span></td>
+    <td>Per-rank batch likely 1&ndash;4; consider lower res / shorter chunk, or a LoRA-style approach.</td>
+  </tr>
+</table>
+
+<div class="callout good">
+  <b>Recommended path:</b> confirm the A100 variant (80 vs 40&nbsp;GB) &rarr; run
+  <code>convert_model_to_dcp</code> &rarr; start on a <b>single 8-GPU node</b> with
+  <code>max_samples_per_batch≈8&ndash;16</code> + gradient accumulation &rarr; verify it trains a few hundred iters
+  without OOM &rarr; only then scale to 16-rank HSDP if you can reserve it.
+</div>
+
+<h2>6. Sources &amp; confidence</h2>
+<ul>
+  <li>Model spec — this repo: <code>README.md</code> (model-family / generation-settings / benchmark tables).</li>
+  <li>Fine-tuning pointer — this repo: <code>README.md</code> §Finetune (links out only; no HW numbers).</li>
+  <li>General training — <a href="https://github.com/NVIDIA/cosmos-framework/blob/main/docs/training.md">cosmos-framework/docs/training.md</a> (&ldquo;tested on 8&times; H100 80&nbsp;GB&rdquo;, FSDP).</li>
+  <li>Action/policy — <a href="https://github.com/NVIDIA/cosmos-framework/blob/main/docs/action_policy_droid_posttrain.md">docs/action_policy_droid_posttrain.md</a>, <code>examples/toml/sft_config/action_policy_droid_repro.toml</code>, <code>examples/launch_sft_action_policy_droid.sh</code>.</li>
+</ul>
+<div class="callout warn">
+  <b>Confidence note:</b> external figures were retrieved and summarized from the live <code>main</code> branch of
+  cosmos-framework. Before committing a long run, verify the exact keys
+  (<code>max_samples_per_batch</code>, <code>grad_accum_iter</code>, <code>data_parallel_*_degree</code>) against the
+  current TOML / <code>_sft_launcher_common.sh</code>, since upstream config can change.
+</div>
+
+<footer>
+  Cosmos3-Nano fine-tuning feasibility — generated for the <code>l-ebesgue/cosmos</code> working tree.
+  Hardware verdicts are first-principles + NVIDIA-validated recipe analysis; treat the per-rank batch numbers as
+  starting points to tune against real OOM behavior on your A100s.
+</footer>
+
+</div>
+</body>
+</html>
